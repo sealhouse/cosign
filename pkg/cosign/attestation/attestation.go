@@ -17,6 +17,7 @@ package attestation
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -284,14 +285,18 @@ func generateCustomPredicate(rawPayload []byte, customType, timestamp string) (m
 
 func generateSLSAProvenanceStatementSLSA02(rawPayload []byte, digest string, repo string) (*Statement, error) {
 	var predicate slsa02_attest.Provenance
-	err := checkRequiredJSONFields(rawPayload, reflect.TypeOf(predicate.ProtoReflect().Interface()))
-	if err != nil {
-		return nil, fmt.Errorf("provenance predicate: %w", err)
-	}
 	protoOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
-	err = protoOpts.Unmarshal(rawPayload, &predicate)
+	err := protoOpts.Unmarshal(rawPayload, &predicate)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal Provenance predicate: %w", err)
+	}
+	switch {
+	case predicate.GetBuilder() == nil:
+		return nil, errors.New("provenance predicate: required field builder missing")
+	case predicate.GetBuilder().GetId() == "":
+		return nil, errors.New("provenance predicate: required field builder.id missing")
+	case predicate.GetBuildType() == "":
+		return nil, errors.New("provenance predicate: required field buildType missing")
 	}
 	predicateObj, err := protoStructToStruct(&predicate)
 	if err != nil {
@@ -335,14 +340,20 @@ func generateSLSAProvenanceStatementSLSA1(rawPayload []byte, digest string, repo
 	}
 
 	var predicate slsa1_attest.Provenance
-	err = checkRequiredJSONFields(modifiedPayload, reflect.TypeOf(predicate.ProtoReflect().Interface()))
-	if err != nil {
-		return nil, fmt.Errorf("provenance predicate: %w", err)
-	}
 	protoOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
 	err = protoOpts.Unmarshal(modifiedPayload, &predicate)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal Provenance predicate: %w", err)
+	}
+	switch {
+	case predicate.GetBuildDefinition() == nil:
+		return nil, errors.New("provenance predicate: required field buildDefinition missing")
+	case predicate.GetBuildDefinition().GetBuildType() == "":
+		return nil, errors.New("provenance predicate: required field buildDefinition.buildType missing")
+	case predicate.GetRunDetails() == nil:
+		return nil, errors.New("provenance predicate: required field runDetails missing")
+	case predicate.GetRunDetails().GetBuilder().GetId() == "":
+		return nil, errors.New("provenance predicate: required field runDetails.builder.id missing")
 	}
 	predicateObj, err := protoStructToStruct(&predicate)
 	if err != nil {
