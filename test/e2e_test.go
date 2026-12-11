@@ -59,9 +59,7 @@ import (
 
 	// Initialize all known client auth plugins
 	"github.com/sigstore/cosign/v4/cmd/cosign/cli"
-	"github.com/sigstore/cosign/v4/cmd/cosign/cli/attach"
 	"github.com/sigstore/cosign/v4/cmd/cosign/cli/attest"
-	"github.com/sigstore/cosign/v4/cmd/cosign/cli/dockerfile"
 	"github.com/sigstore/cosign/v4/cmd/cosign/cli/download"
 	"github.com/sigstore/cosign/v4/cmd/cosign/cli/generate"
 	"github.com/sigstore/cosign/v4/cmd/cosign/cli/initialize"
@@ -79,6 +77,7 @@ import (
 	"github.com/sigstore/cosign/v4/pkg/cosign/env"
 	"github.com/sigstore/cosign/v4/pkg/cosign/kubernetes"
 	ociremote "github.com/sigstore/cosign/v4/pkg/oci/remote"
+	"github.com/sigstore/cosign/v4/pkg/oci/static"
 	sigs "github.com/sigstore/cosign/v4/pkg/signature"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	v1 "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
@@ -3775,121 +3774,7 @@ func TestSaveLoadAttestation(t *testing.T) {
 	}
 }
 
-func TestAttestDownloadAttachNewBundle(t *testing.T) {
-	repo, stop := reg(t)
-	defer stop()
-
-	imgName := path.Join(repo, "attest-new-bundle")
-	_, _, cleanup := mkimage(t, imgName)
-	defer cleanup()
-
-	// Download should fail before attesting
-	ctx := context.Background()
-	regOpts := options.RegistryOptions{}
-	attOpts := options.AttestationDownloadOptions{}
-	out := bytes.Buffer{}
-	must(download.AttestationCmd(ctx, regOpts, attOpts, imgName, &out), t)
-	assert.Len(t, out.Bytes(), 0, "expected empty output")
-
-	// Attest first image
-	td := t.TempDir()
-	_, privKeyPath, _ := keypair(t, td)
-
-	slsaAttestation := `{ "buildType": "x", "builder": { "id": "2" }, "recipe": {} }`
-	slsaAttestationPath := filepath.Join(td, "attestation.slsa.json")
-	if err := os.WriteFile(slsaAttestationPath, []byte(slsaAttestation), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	attestCommand := attest.AttestCommand{
-		KeyOpts: options.KeyOpts{
-			SigningConfig: rekorSigningConfig(),
-			KeyRef:        privKeyPath,
-			PassFunc:      passFunc,
-		},
-		PredicatePath: slsaAttestationPath,
-		PredicateType: "slsaprovenance",
-	}
-
-	must(attestCommand.Exec(ctx, imgName), t)
-
-	// Download should now succeed - redirect stdout to use with attach
-	out = bytes.Buffer{}
-	must(download.AttestationCmd(ctx, regOpts, attOpts, imgName, &out), t)
-	assert.True(t, len(out.Bytes()) > 0)
-
-	// Create a new image to attach to
-	img2Name := path.Join(repo, "attest-new-bundle-2")
-	_, _, cleanup = mkimage(t, img2Name)
-	defer cleanup()
-
-	bundlePath := filepath.Join(td, "downloaded-bundle.sigstore.json")
-	if err := os.WriteFile(bundlePath, out.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	must(attach.BundleCmd(ctx, regOpts, []string{bundlePath}, img2Name), t)
-
-	// Download should succeed on second image
-	out = bytes.Buffer{}
-	must(download.AttestationCmd(ctx, regOpts, attOpts, img2Name, &out), t)
-	assert.True(t, len(out.Bytes()) > 0)
-}
-
-func TestSignDownloadAttachNewBundle(t *testing.T) {
-	repo, stop := reg(t)
-	defer stop()
-
-	imgName := path.Join(repo, "sign-new-bundle")
-	_, _, cleanup := mkimage(t, imgName)
-	defer cleanup()
-
-	// Download should fail before attesting
-	ctx := context.Background()
-	regOpts := options.RegistryOptions{}
-	mustErr(download.SignatureCmd(ctx, regOpts, imgName, os.Stdout), t)
-
-	// Sign first image
-	td := t.TempDir()
-	_, privKeyPath, _ := keypair(t, td)
-	ko := options.KeyOpts{
-		SigningConfig: rekorSigningConfig(),
-		KeyRef:        privKeyPath,
-		PassFunc:      passFunc,
-	}
-	so := options.SignOptions{
-		Upload: true,
-	}
-
-	must(sign.SignCmd(ctx, ro, ko, so, []string{imgName}), t)
-
-	// Download should now succeed - redirect stdout to use with attach
-	out := bytes.Buffer{}
-	must(download.SignatureCmd(ctx, regOpts, imgName, &out), t)
-
-	// Create a new image to attach to
-	img2Name := path.Join(repo, "sign-new-bundle-2")
-	_, _, cleanup = mkimage(t, img2Name)
-	defer cleanup()
-
-	bundlePath := filepath.Join(td, "downloaded-bundle.sigstore.json")
-	if err := os.WriteFile(bundlePath, out.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	must(attach.BundleCmd(ctx, regOpts, []string{bundlePath}, img2Name), t)
-
-	// Download should succeed on second image
-	must(download.SignatureCmd(ctx, regOpts, img2Name, os.Stdout), t)
-}
-
-func TestAttachSBOM(t *testing.T) {
-	td := t.TempDir()
-	err := downloadAndSetEnv(t, rekorURL+"/api/v1/log/publicKey", env.VariableSigstoreRekorPublicKey.String(), td)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+func TestDownloadSBOM(t *testing.T) {
 	repo, stop := reg(t)
 	defer stop()
 	ctx := context.Background()
@@ -3904,15 +3789,26 @@ func TestAttachSBOM(t *testing.T) {
 	if errPl == nil {
 		t.Fatalf("Expected error when passing Platform to single arch image")
 	}
-	_, err = download.SBOMCmd(ctx, options.RegistryOptions{}, options.SBOMDownloadOptions{}, img.Name(), &out)
+	_, err := download.SBOMCmd(ctx, options.RegistryOptions{}, options.SBOMDownloadOptions{}, img.Name(), &out)
 	if err == nil {
 		t.Fatal("Expected error")
 	}
 	t.Log(out.String())
 	out.Reset()
 
-	// Upload it!
-	must(attach.SBOMCmd(ctx, options.RegistryOptions{}, options.RegistryExperimentalOptions{}, "./testdata/bom-go-mod.spdx", "spdx", imgName), t)
+	// Seed a legacy SBOM attachment without the removed attach command.
+	want, err := os.ReadFile("./testdata/bom-go-mod.spdx")
+	must(err, t)
+	ref, err := name.ParseReference(imgName)
+	must(err, t)
+	regOpts := options.RegistryOptions{}
+	remoteOpts, err := regOpts.ClientOpts(ctx)
+	must(err, t)
+	dstRef, err := ociremote.SBOMTag(ref, remoteOpts...)
+	must(err, t)
+	sbomImg, err := static.NewFile(want, static.WithLayerMediaType("spdx"))
+	must(err, t)
+	must(remote.Write(dstRef, sbomImg, registryClientOpts(ctx)...), t)
 
 	sboms, err := download.SBOMCmd(ctx, options.RegistryOptions{}, options.SBOMDownloadOptions{}, imgName, &out)
 	if err != nil {
@@ -3922,38 +3818,9 @@ func TestAttachSBOM(t *testing.T) {
 	if len(sboms) != 1 {
 		t.Fatalf("Expected one sbom, got %d", len(sboms))
 	}
-	want, err := os.ReadFile("./testdata/bom-go-mod.spdx")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if diff := cmp.Diff(string(want), sboms[0]); diff != "" {
 		t.Errorf("diff: %s", diff)
 	}
-
-	// Generate key pairs to sign the sbom
-	td1 := t.TempDir()
-	td2 := t.TempDir()
-	_, privKeyPath1, pubKeyPath1 := keypair(t, td1)
-	_, _, pubKeyPath2 := keypair(t, td2)
-
-	// Verify should fail on a bad input
-	mustErr(verify(pubKeyPath1, imgName, true, nil, false), t)
-	mustErr(verify(pubKeyPath2, imgName, true, nil, false), t)
-
-	// Now sign the sbom with one key
-	ko1 := options.KeyOpts{
-		SigningConfig: rekorSigningConfig(),
-		KeyRef:        privKeyPath1,
-		PassFunc:      passFunc,
-	}
-	so := options.SignOptions{
-		Upload: true,
-	}
-	must(sign.SignCmd(ctx, ro, ko1, so, []string{imgName}), t)
-
-	// Now verify should work with that one, but not the other
-	must(verify(pubKeyPath1, imgName, true, nil, false), t)
-	mustErr(verify(pubKeyPath2, imgName, true, nil, false), t)
 }
 
 func TestNoTlog(t *testing.T) {
@@ -4280,157 +4147,6 @@ func TestOffline(t *testing.T) {
 
 	// Confirm offline verification fails on the fake bundle
 	mustErr(verifyCmd.Exec(ctx, []string{img1}), t)
-}
-
-func TestDockerfileVerify(t *testing.T) {
-	td := t.TempDir()
-
-	// set up SIGSTORE_ variables to point to keys for the local instances
-	err := setLocalEnv(t, td)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// unset the roots that were generated for timestamp signing, they won't work here
-	err = fulcioroots.ReInit()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	trustedRootPath := prepareTrustedRoot(t, "")
-
-	identityToken, err := getOIDCToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// create some images
-	repo, stop := reg(t)
-	defer stop()
-	signedImg1 := path.Join(repo, "cosign-e2e-dockerfile-signed1")
-	_, _, cleanup1 := mkimage(t, signedImg1)
-	defer cleanup1()
-	signedImg2 := path.Join(repo, "cosign-e2e-dockerfile-signed2")
-	_, _, cleanup2 := mkimage(t, signedImg2)
-	defer cleanup2()
-	unsignedImg := path.Join(repo, "cosign-e2e-dockerfile-unsigned")
-	_, _, cleanupUnsigned := mkimage(t, unsignedImg)
-	defer cleanupUnsigned()
-
-	// sign the images using --identity-token
-	ko := options.KeyOpts{
-		SigningConfig:    rekorSigningConfig(),
-		IDToken:          identityToken,
-		SkipConfirmation: true,
-	}
-	so := options.SignOptions{
-		Upload:           true,
-		SkipConfirmation: true,
-	}
-	ctx := context.Background()
-	must(sign.SignCmd(ctx, ro, ko, so, []string{signedImg1}), t)
-	must(sign.SignCmd(ctx, ro, ko, so, []string{signedImg2}), t)
-
-	// create the dockerfiles
-	singleStageDockerfileContents := fmt.Sprintf(`
-FROM %s
-`, signedImg1)
-	singleStageDockerfile := mkfile(singleStageDockerfileContents, td, t)
-
-	unsignedBuildStageDockerfileContents := fmt.Sprintf(`
-FROM %s
-
-FROM %s
-
-FROM %s
-`, signedImg1, unsignedImg, signedImg2)
-	unsignedBuildStageDockerfile := mkfile(unsignedBuildStageDockerfileContents, td, t)
-
-	fromAsDockerfileContents := fmt.Sprintf(`
-FROM --platform=linux/amd64 %s AS base
-`, signedImg1)
-	fromAsDockerfile := mkfile(fromAsDockerfileContents, td, t)
-
-	withArgDockerfileContents := `
-ARG test_image
-
-FROM ${test_image}
-`
-	withArgDockerfile := mkfile(withArgDockerfileContents, td, t)
-
-	withLowercaseDockerfileContents := fmt.Sprintf(`
-from %s
-`, signedImg1)
-	withLowercaseDockerfile := mkfile(withLowercaseDockerfileContents, td, t)
-
-	issuer := os.Getenv("ISSUER_URL")
-
-	tests := []struct {
-		name       string
-		dockerfile string
-		baseOnly   bool
-		env        map[string]string
-		wantErr    bool
-	}{
-		{
-			name:       "verify single stage",
-			dockerfile: singleStageDockerfile,
-		},
-		{
-			name:       "verify unsigned build stage",
-			dockerfile: unsignedBuildStageDockerfile,
-			wantErr:    true,
-		},
-		{
-			name:       "verify base image only",
-			dockerfile: unsignedBuildStageDockerfile,
-			baseOnly:   true,
-		},
-		{
-			name:       "verify from as",
-			dockerfile: fromAsDockerfile,
-		},
-		{
-			name:       "verify with arg",
-			dockerfile: withArgDockerfile,
-			env:        map[string]string{"test_image": signedImg1},
-		},
-		{
-			name:       "verify image exists but is unsigned",
-			dockerfile: withArgDockerfile,
-			env:        map[string]string{"test_image": unsignedImg},
-			wantErr:    true,
-		},
-		{
-			name:       "verify with lowercase",
-			dockerfile: withLowercaseDockerfile,
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			cmd := dockerfile.VerifyDockerfileCommand{
-				VerifyCommand: cliverify.VerifyCommand{
-					CommonVerifyOptions: options.CommonVerifyOptions{
-						TrustedRootPath: trustedRootPath,
-					},
-					CertVerifyOptions: options.CertVerifyOptions{
-						CertOidcIssuer: issuer,
-						CertIdentity:   certID,
-					},
-				},
-				BaseOnly: test.baseOnly,
-			}
-			args := []string{test.dockerfile}
-			for k, v := range test.env {
-				t.Setenv(k, v)
-			}
-			if test.wantErr {
-				mustErr(cmd.Exec(ctx, args), t)
-			} else {
-				must(cmd.Exec(ctx, args), t)
-			}
-		})
-	}
 }
 
 func TestManifestVerify(t *testing.T) {
